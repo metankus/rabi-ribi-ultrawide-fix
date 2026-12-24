@@ -141,7 +141,7 @@ static void FullWidth(int* a) { Fill(a, 0, g_uw.wide); }
 
 // ---- backgrounds: recorded draw calls, continued on the sides
 enum { SHEET_SOLID = 238, SHEET_EDGES = 262, SHEET_LOWHP = 107, SHEET_FRAME = 188, SHEET_PAPER = 185, SHEET_ROOM = 114, SHEET_MENU = 115 };
-struct Rec { int op; int a[11]; PenState s; int sheet, srcw; Box b; uint32_t key, look; float period; int nLeft, nRight, fromLeft, fromRight; bool full; uint32_t src, same; int waveA, waveB; };
+struct Rec { int op; int a[11]; PenState s; int sheet, srcw; Box b; uint32_t key, look; float period; int nLeft, nRight, fromLeft, fromRight; bool full; uint32_t src, same; int waveA, waveB; bool shortEnd; };
 static std::vector<Rec> g_rec;
 static std::vector<int> g_order;
 static bool g_recOn = false, g_weather = false, g_recFull = false;
@@ -202,6 +202,32 @@ static void FindWaves() {
     }
 }
 
+// A row of thin strips from edge to edge: one row even if every strip has its own transparency (the floor of background 126 is lighter
+// near the player), and even if the game stops it a little before the right edge. g_order[s0..s1) = the same picture at any transparency.
+static void ThinRow(int s0, int s1) {
+    const double W = g_uw.w, M = g_uw.m, x0 = g_rec[g_order[s0]].b.x0, width = g_rec[g_order[s0]].b.x1 - x0;
+    if (s1 - s0 < 24 || g_rec[g_order[s0]].op != OP_EXTEND || width < 4 || width > 20 * g_uw.scale) return;
+    static std::vector<int> row;
+    row.assign(g_order.begin() + s0, g_order.begin() + s1);
+    std::sort(row.begin(), row.end(), [](int p, int q) { return g_rec[p].b.x0 != g_rec[q].b.x0 ? g_rec[p].b.x0 < g_rec[q].b.x0 : p < q; });
+    const double left = g_rec[row.front()].b.x0, right = g_rec[row.back()].b.x0;
+    int places = 1;
+    for (size_t k = 1; k < row.size(); k++) {
+        double d = g_rec[row[k]].b.x0 - g_rec[row[k - 1]].b.x0;
+        if (g_rec[row[k]].waveA >= 0 || d > 1.5 && fabs(d - width) > 2.5) return;
+        places += d > 1.5;
+    }
+    if (places < 24) return;
+    const double p = (right - left) / (places - 1);
+    if (left > 2 || right + p < W - 40 * g_uw.scale) return;
+    for (int i : row) {
+        Rec& r = g_rec[i];
+        r.period = (float)p; r.nLeft = r.nRight = 0; r.fromLeft = r.fromRight = 1;
+        if (r.b.x0 <= left + 1.5) while (r.nLeft < 200 && r.b.x1 - (r.nLeft + 1) * p > -M) r.nLeft++;
+        if (r.b.x0 >= right - 1.5) { while (r.nRight < 200 && r.b.x0 + (r.nRight + 1) * p < W + M) r.nRight++; r.shortEnd = right + p < W - 1; }
+    }
+}
+
 // Finds rows of the same picture at a constant distance and how many more of them each side needs.
 static LONGLONG g_cost = 0, g_costMax = 0, g_costFrame = 0;
 static LONGLONG Now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
@@ -253,6 +279,7 @@ static void FindTiles() {
             while (last.fromRight <= last.nRight && taken(last.b.x0 + last.fromRight * p)) last.fromRight++;
         } else
             for (int k = i; k < j; k++) { const Rec& r = g_rec[g_order[k]]; if (r.waveA < 0 && !r.full && Small(r) && r.sheet >= 0 && r.sheet < 1024) g_sheetCount[r.sheet]++; }
+        if (j >= s1) ThinRow(s0, s1);
         i = j;
     }
 }
@@ -302,7 +329,10 @@ static void DrawSide(int l, int r) {
         if (visible(e.b, 0)) put(e.op, e.a, 0);
         if (e.period > 0) {
             for (int k = e.fromLeft; k <= e.nLeft; k++) { int dx = -(int)floor(k * e.period + 0.5); if (visible(e.b, dx)) put(e.op, e.a, dx); }
-            for (int k = e.fromRight; k <= e.nRight; k++) { int dx = (int)floor(k * e.period + 0.5); if (visible(e.b, dx)) put(e.op, e.a, dx); }
+            bool gap = e.shortEnd && l >= M + W;                // the row stops inside the game's own picture: go on from there
+            if (gap) Area(M + (int)ceil(e.b.x1), r);
+            for (int k = e.fromRight; k <= e.nRight; k++) { int dx = (int)floor(k * e.period + 0.5); if (gap || visible(e.b, dx)) put(e.op, e.a, dx); }
+            if (gap) Area(l, r);
         } else if (e.waveA >= 0) {                              // turned by 180 degrees around the end of the wave: height and slope go on
             const Rec& end = g_rec[l < M ? e.waveA : e.waveB];
             int a[11], dy = 2 * (end.a[1] - e.a[1]), dx = (int)floor(l < M ? 2 * end.b.x0 - e.b.x0 - e.b.x1 : 2 * end.b.x1 - e.b.x0 - e.b.x1);
@@ -379,17 +409,44 @@ static int __cdecl KeepPicture(int handle) {     // 1 = freed later, by FreeKept
     g_keep.push_back(handle);
     return 1;
 }
-static void EndBg() {
-    if (!g_bgDepth || --g_bgDepth) return;
-    CameraBack();
-    if (!g_recOn || g_rec.empty()) { FreeKept(); return; }
+static void ReplaySides() {                      // draws what was recorded so far on the sides
+    if (!g_recOn || g_rec.empty()) return;
     PenState s = GetState();
     FindTiles();
     if (g_cfg.debug) { LONGLONG t = Now(); FindGhosts(); g_costFrame -= Now() - t; }       // a check for tests: not part of the mod's cost
     DrawSide(g_uw.visL, std::min(g_uw.m, g_uw.visR));
     DrawSide(std::max(g_uw.m + g_uw.w, g_uw.visL), g_uw.visR);
     SetState(s);
+    g_rec.clear();
+}
+static void EndBg() {
+    if (!g_bgDepth || --g_bgDepth) return;
+    CameraBack();
+    ReplaySides();
     FreeKept();
+}
+
+// Pictures the game cuts into lines of one pixel to let them wave (backgrounds 124, 130..133: up to 360 lines, each drawn twice with another
+// blend mode). Recorded, they cost up to 5 ms a frame: every blend change is a new batch for the graphics card. A line is longer than the
+// 16:9 picture, so it is just not cut off there; a missing end is mirrored at once, in the same blend mode.
+static bool ThinLine(int op, int* a, int sheet) {
+    if (!g_recOn || op != OP_EXTEND || sheet < 0 || sheet == SHEET_SOLID || G<int16_t>(G_SRCH) > 2 || G<int16_t>(G_SRCW) <= 64) return false;
+    Box b = BoxOf(op, a);
+    const double tol = 40 * g_uw.scale, M = g_uw.m;
+    if (b.x0 > tol || b.x1 < g_uw.w - tol || b.y1 - b.y0 > 4 * g_uw.scale) return false;
+    ReplaySides();                                              // what lies under the lines
+    Area(g_uw.visL, g_uw.visR);
+    for (double e : { b.x0, b.x1 }) {
+        if (e == b.x0 ? e + M <= g_uw.visL : e + M >= g_uw.visR) continue;
+        int o = op, c[11];
+        memcpy(c, a, kOps[op].args * 4);
+        MirrorX(&o, c, (int)floor(2 * e + 0.5));
+        ShiftX(o, c, g_uw.m);
+        CallOp(o, c);
+        g_side++;
+    }
+    ShiftX(op, a, g_uw.m);
+    return true;
 }
 
 // ---- wide camera
@@ -614,6 +671,17 @@ static int HudShiftOf(const Box& b) {
     return c < 400 ? g_uw.m - g_uw.hudShift : c > 860 ? g_uw.m + g_uw.hudShift : g_uw.m;
 }
 
+// A text is drawn letter by letter: all of them move like the whole line, or a line across two thirds is torn apart ("CA  RROT").
+int TextShiftOf(double x0, double x1) {                         // game pixels, 0..1280
+    const int left = g_uw.m - g_uw.hudShift, mid = g_uw.m, right = g_uw.m + g_uw.hudShift;
+    double c = (x0 + x1) / 2;
+    if (x1 - x0 > 400) return x0 < 200 && 1280 - x1 > x0 + 200 ? left : x0 > 700 ? right : mid;     // a long line: by the side it starts from
+    return c < 400 ? left : c > 860 ? right : mid;
+}
+static bool g_textOn = false; static int g_textShift = 0;
+static void *g_textFn, *g_textRet;
+static int HudShift(const Box& b) { return g_textOn ? g_textShift : HudShiftOf(b); }
+
 // A frame of light along the edges of the screen and the backdrop of the options page (it has dark borders): stretched over the wide picture.
 static bool StretchFrame(int op, const int* a, int sheet, int* out) {
     if (!g_worldFrame || !(sheet == SHEET_FRAME && op == OP_ROTA && AsF(a[3]) == 0) && !(sheet == SHEET_PAPER && op == OP_EXTEND)) return false;
@@ -624,7 +692,33 @@ static bool StretchFrame(int op, const int* a, int sheet, int* out) {
     if (op == OP_ROTA ? a[6] != 0 : a[0] > a[2]) std::swap(e[0], e[2]);
     memset(out, 0, 11 * sizeof(int));
     memcpy(out, e, sizeof e);
+    if (sheet == SHEET_PAPER) BlackSides(g_uw.visL, g_uw.visR, G<int>(D_BLEND), G<int>(D_PARAM));    // narrow room: the panel of the pause menu goes on beside it
     return true;
+}
+
+// Going through a door: black squares grow and shrink column by column, 20 x 12 of them = a 16:9 screen (0x70d33d). The mod draws the
+// whole wall itself, over the wide picture, in the same time as the game: the wave crosses more columns, a little faster.
+static bool g_item = false, g_doors = false, g_doorsDone = false;
+static void DrawDoors(const int* first) {
+    const float t = G<float>(0x1b258f0);
+    const double grow = G<uint8_t>(0x147363c) && !G<uint8_t>(0x11bbe6e) ? 2 : 1;
+    const int more = (int)ceil(g_uw.ml / 64);
+    int pw = 0, ph = 0;
+    o_GetSize(first[4], &pw, &ph);                              // 16 pixels of the sheet, but the game keeps some sheets at half size
+    if (pw <= 0) return;
+    Area(0, g_uw.wide);
+    for (int c = -more; c < 20 + more; c++) for (int row = 0; row < 12; row++) {
+        double p = (c + more) * 19.0 / (19 + 2 * more), z, angle;           // the column's place in the wave, 0..19
+        if (t <= 280) { z = t * 0.1 - p * 0.5 - row * 0.05; angle = std::max(0.0, 90 - 3 * t + 22 * p); }
+        else { z = 4 - (t - 280) * 0.1 + p * 0.5; angle = std::min(std::max(2 * (t - 280) + 90 - 10 * p, 90.0), 180.0); }
+        z = std::min(std::max(z, 0.0), 4.0) * grow;
+        if (z <= 0) continue;
+        int a[11];
+        memcpy(a, first, kOps[OP_ROTA].args * 4);
+        a[0] = g_uw.m + (int)floor((c * 64 + 32) * g_uw.scale + 0.5); a[1] = (int)floor((row * 64 + 32) * g_uw.scale + 0.5);
+        a[2] = AsI((float)(z * g_uw.scale * 16 / pw)); a[3] = AsI((float)(angle * 3.14159265 / 180));
+        CallOp(OP_ROTA, a);
+    }
 }
 
 // ---- every draw call of the game passes here; the arguments are changed in place
@@ -646,6 +740,14 @@ static void __cdecl OnDraw(int op, int* a, uint8_t* ret) {
         Area(0, wide);
         return;
     }
+    if (g_doors && op == OP_ROTA) {
+        if (!g_doorsDone) { g_doorsDone = true; DrawDoors(a); }
+        a[0] -= 100000;                                         // the game's own squares draw nothing
+        return;
+    }
+    const double tol = 4 * g_uw.scale;
+    // Fills of the whole screen: some end 2 pixels early (-2 + 1280), and next to their end the picture shows the white neighbour of the sheet
+    const bool black = sheet == SHEET_SOLID && (G<int16_t>(G_SRCX) == 64 || !(G<uint32_t>(D_BRIGHT) & 0xffffff));
     int f[11];
     if (StretchFrame(op, a, sheet, f)) {
         bool bg = ph == PH_BG;
@@ -658,18 +760,22 @@ static void __cdecl OnDraw(int op, int* a, uint8_t* ret) {
         return;
     }
     if (ph == PH_BG) {
+        if (op == OP_EXTEND && sheet == SHEET_SOLID) {
+            Box b = BoxOf(op, a);
+            if (b.x0 <= tol && b.x0 > -tol && b.x1 >= W - tol && b.x1 < W + tol) { bool turned = a[0] > a[2]; a[0] = turned ? W + OVER : -OVER; a[2] = turned ? -OVER : W + OVER; }
+        }
+        if (ThinLine(op, a, sheet)) return;
         if (g_recOn && kOps[op].args) Record(op, a, sheet);
         Area(std::max(M, g_uw.visL), std::min(M + W, g_uw.visR));
         ShiftX(op, a, M);
         return;
     }
-    const double tol = 4 * g_uw.scale;
     if (ph == PH_WORLD) {
         Area(g_uw.visL, g_uw.visR);
         if (op == OP_EXTEND && sheet >= 0 && G<int16_t>(G_SRCW) <= 64) {
             Box b = BoxOf(op, a);
             double t = 40 * g_uw.scale;                         // screen shake moves these too
-            if (b.x0 <= t && b.x1 >= W - t && b.x1 - b.x0 >= W - 2) { FullWidth(a); return; }
+            if (b.x0 <= t && b.x1 >= W - t && b.x1 - b.x0 >= W - 2) { FullWidth(a); if (black) Area(0, wide); return; }
         }
         if (g_hidden && !FromTiles(DrawnBy(a))) HiddenDraw(BoxOf(op, a));
         ShiftX(op, a, g_worldFrame ? g_uw.shift : M);
@@ -678,10 +784,16 @@ static void __cdecl OnDraw(int op, int* a, uint8_t* ret) {
     // menus, dialogs, HUD
     if (op == OP_EXTEND && sheet == SHEET_SOLID) {              // fills that touch an edge go on to the real edge
         Box b = BoxOf(op, a);
-        int s = ph == PH_HUD ? HudShiftOf(b) : M, l = b.x0 <= 0 ? 0 : (int)b.x0 + s, r = b.x1 >= W ? wide : (int)b.x1 + s;
+        bool across = b.x0 <= tol && b.x1 >= W - tol;
+        int s = ph == PH_HUD ? HudShift(b) : M, l = across || b.x0 <= 0 ? 0 : (int)b.x0 + s, r = across || b.x1 >= W ? wide : (int)b.x1 + s;
         Fill(a, l, r);
-        bool all = g_worldFrame && b.x0 <= 0 && b.x1 >= W && b.y0 <= 0 && b.y1 >= g_uw.h;  // a tint or flash over the game: not on the black sides of a narrow room (the black lines at the top and bottom go on, also over the menu panel)
+        bool all = g_worldFrame && !black && across && b.y0 <= tol && b.y1 >= g_uw.h - tol;    // a tint or flash over the game: not on the black sides of a narrow room (black goes on: the HUD can be there)
         Area(all ? g_uw.visL : 0, all ? g_uw.visR : wide);
+        return;
+    }
+    if (g_item) {                                               // "item found": rays and rings go on over the sides
+        Area(0, wide);
+        ShiftX(op, a, M);
         return;
     }
     if (sheet == SHEET_EDGES && op == OP_EXTEND) {
@@ -729,7 +841,7 @@ static void __cdecl OnDraw(int op, int* a, uint8_t* ret) {
                     BlackSides(M, M + W, G<int>(D_BLEND), G<int>(D_PARAM));
             }
         } else if (ph == PH_HUD) {
-            ShiftX(op, a, HudShiftOf(b));
+            ShiftX(op, a, HudShift(b));
             Area(0, wide);
             return;
         }
@@ -738,7 +850,7 @@ static void __cdecl OnDraw(int op, int* a, uint8_t* ret) {
         Area(0, wide);
         return;
     } else if (ph == PH_HUD) {
-        ShiftX(op, a, HudShiftOf(BoxOf(op, a)));
+        ShiftX(op, a, HudShift(BoxOf(op, a)));
         Area(0, wide);
         return;
     }
@@ -772,16 +884,51 @@ static __declspec(naked) void FreeThunk() {     // cdecl (handle, flag)
     __asm ret
 }
 
+// Calls of the text function in the HUD code: x in xmm1, the letter distance is the first stack argument, ecx = the text. The return address
+// is exchanged for the time of the call, so the function sees its stack arguments where they were.
+static __declspec(naked) void TextEnd() {
+    __asm push eax                                              // place for the real return address
+    SAVE_REGS
+    __asm mov eax, g_textRet
+    __asm mov [esp + 164], eax
+    __asm mov g_textRet, 0
+    __asm mov g_textOn, 0
+    LOAD_REGS
+    __asm ret
+}
+static void __cdecl TextPre(uint8_t* s) {                       // s: what SAVE_REGS has put on the stack
+    if (!g_uw.active || g_textRet || CurPhase() != PH_HUD) return;
+    const char* text = *(const char**)(s + 156);
+    double x = *(float*)(s + 16), step = *(float*)(s + 168);
+    if (!text || !(x > -5000 && x < 5000) || !(step > 0 && step < 200)) return;
+    int n = (int)strnlen(text, 200);
+    g_textShift = TextShiftOf(x, x + n * step * 0.77);         // seen in game: 17 between letters of size 22
+    if (g_dumpNow) LogLine("[hudtext] x %.0f step %.1f, %d letters, moved by %d: %.60s", x, step, n, g_textShift, text);
+    g_textOn = true;
+    g_textRet = *(void**)(s + 164);
+    *(void**)(s + 164) = (void*)TextEnd;
+}
+static __declspec(naked) void TextThunk() {
+    SAVE_REGS
+    __asm mov eax, esp
+    __asm push eax
+    __asm call TextPre
+    __asm add esp, 4
+    LOAD_REGS
+    __asm jmp dword ptr [g_textFn]
+}
+
 struct Site { uint32_t va; int op; };
 static const Site kDrawSites[] = {
     { 0x408065, OP_EXTEND }, { 0x4087df, OP_EXTEND }, { 0x4089de, OP_EXTEND }, { 0x7580ab, OP_EXTEND }, { 0x407e95, OP_GRAPH }, { 0x407fbe, OP_TURN },
     { 0x407f1e, OP_ROTA3 }, { 0x408770, OP_ROTA3 }, { 0x408933, OP_ROTA3 }, { 0x407ee1, OP_ROTA }, { 0x41ae52, OP_STRFONT }, { 0x41af09, OP_STREXT }, { 0x6e32d8, OP_SAVE },
 };
 struct Group { uint32_t target, from, to; int count, op; };     // all calls of one function
+static const Group kTextGroups[] = { { 0x41b9b0, 0x463030, 0x464252, 6 }, { 0x41b9b0, 0x4608a0, 0x46301f, 8 }, { 0x41b9b0, 0x45df50, 0x45fda0, 8 }, { 0x41b9b0, 0x7507d0, 0x750ebe, 1 } };
 static const Group kDrawGroups[] = { { 0x762240, 0x401000, 0x761000, 6, OP_BOX }, { 0x763730, 0x401000, 0x761000, 12, OP_LINE }, { 0x7818f0, 0x401000, 0x761000, 14, OP_STR } };
 
 // ---- calls of the frame function that start or end something
-enum Kind { K_FRAME, K_BGMAIN, K_BG, K_WEATHER, K_WORLD, K_HUD, K_AFTERWORLD, K_LEAVES, K_LEAVESEND };
+enum Kind { K_FRAME, K_BGMAIN, K_BG, K_WEATHER, K_WORLD, K_HUD, K_AFTERWORLD, K_LEAVES, K_LEAVESEND, K_ITEM, K_DOORS };
 struct WrapSite { uint32_t va, target; Kind kind; };
 static const WrapSite kWraps[] = {
     { 0x75a965, 0x756850, K_FRAME }, { 0x757fd9, 0x734070, K_BGMAIN },
@@ -792,6 +939,7 @@ static const WrapSite kWraps[] = {
     { 0x758bfe, 0x48a470, K_WORLD }, { 0x758c11, 0x447290, K_WORLD }, { 0x7588a5, 0x5fc230, K_WORLD }, { 0x463c2a, 0x427450, K_WORLD }, { 0x430674, 0x407810, K_WORLD },
     { 0x7587db, 0x6e3140, K_AFTERWORLD },
     { 0x7588b1, 0x463030, K_HUD }, { 0x7588b6, 0x4608a0, K_HUD }, { 0x7588bb, 0x49c490, K_HUD }, { 0x758ddb, 0x45df50, K_HUD }, { 0x46423c, 0x45df50, K_HUD }, { 0x759551, 0x7507d0, K_HUD },
+    { 0x464230, 0x4238b0, K_ITEM }, { 0x70d4ef, 0x407810, K_DOORS },
 };
 static const int kWrapCount = _countof(kWraps);
 static void* g_wrapFn[32];
@@ -813,6 +961,17 @@ static void FullscreenAsBorderless() {
 static void OptionBack() {
     if (g_optionBack && G<int>(G_WINDOWMODE) == 2) G<int>(G_WINDOWMODE) = 1;
     g_optionBack = false;
+}
+
+// The game applies its "window size" option whenever the options are saved, also when it is a borderless window: 2580x1080 in the middle of
+// the desktop. As long as one of the borderless modes is on, the window stays as big as the screen (the game does the same at its start).
+static void(__cdecl* o_ApplySize)();
+static int(__cdecl* o_WindowSize)(int, int);
+static void __cdecl H_ApplySize() {
+    int mode = G<int>(G_WINDOWMODE);
+    if (!g_uw.active || mode < 1 || mode > 3 || !G<int>(0xca8804) || !G<int>(0xca8858)) { o_ApplySize(); return; }     // no window yet / a real window
+    G<int>(0x1b24090) = G<int>(0x1af1fa8);
+    o_WindowSize(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
 }
 
 // Windows 11 rounds the corners of a borderless window too: the desktop shows through in the bottom corners
@@ -847,7 +1006,7 @@ static void FrameStart() {
     FreeKept();
     g_prevWorld = g_worldFrame;
     g_worldFrame = false; g_forced = false; g_manualBg = false;
-    g_bgDepth = 0; g_sp = 0;
+    g_bgDepth = 0; g_sp = 0; g_item = g_doors = g_doorsDone = false; g_textOn = false; g_textRet = nullptr;
     g_uw.shift = g_uw.m; g_uw.visL = g_uw.m; g_uw.visR = g_uw.m + g_uw.w; g_uw.camX = G<int>(G_CAMX);   // until the room is drawn
     Cull(false);
 }
@@ -873,6 +1032,8 @@ static void __cdecl WrapPre(int n) {
     case K_WEATHER: BeginBg(true); break;
     case K_WORLD: g_forced = true; g_force = PH_WORLD; Cull(true); break;
     case K_HUD: g_forced = true; g_force = PH_HUD; break;
+    case K_ITEM: g_forced = true; g_force = PH_UI; g_item = true; break;
+    case K_DOORS: g_doors = true; break;
     case K_AFTERWORLD: Cull(false); break;
     default: break;
     }
@@ -888,14 +1049,16 @@ static void __cdecl WrapPost(int n) {
     switch (k) {
     case K_BGMAIN: case K_BG: case K_WEATHER: case K_LEAVESEND: EndBg(); break;
     case K_LEAVES: g_manualBg = true; BeginBg(false); break;
+    case K_ITEM: g_item = false; break;
+    case K_DOORS: g_doors = false; break;
     default: break;
     }
 }
 #define WRAP(n) static __declspec(naked) void W##n() { SAVE_REGS __asm push n __asm call WrapPre __asm add esp, 4 LOAD_REGS __asm call dword ptr [g_wrapFn + n * 4] \
     SAVE_REGS __asm push n __asm call WrapPost __asm add esp, 4 LOAD_REGS __asm ret }
 WRAP(0) WRAP(1) WRAP(2) WRAP(3) WRAP(4) WRAP(5) WRAP(6) WRAP(7) WRAP(8) WRAP(9) WRAP(10) WRAP(11) WRAP(12) WRAP(13)
-WRAP(14) WRAP(15) WRAP(16) WRAP(17) WRAP(18) WRAP(19) WRAP(20) WRAP(21) WRAP(22) WRAP(23) WRAP(24) WRAP(25)
-static void* const kWrapThunks[] = { W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15, W16, W17, W18, W19, W20, W21, W22, W23, W24, W25 };
+WRAP(14) WRAP(15) WRAP(16) WRAP(17) WRAP(18) WRAP(19) WRAP(20) WRAP(21) WRAP(22) WRAP(23) WRAP(24) WRAP(25) WRAP(26) WRAP(27)
+static void* const kWrapThunks[] = { W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15, W16, W17, W18, W19, W20, W21, W22, W23, W24, W25, W26, W27 };
 static_assert(_countof(kWrapThunks) == _countof(kWraps), "one thunk per call");
 
 // ---- limits inside the object code
@@ -994,8 +1157,12 @@ static void LimitsOff() {
     g_waveIdx = -2; g_waveX = -48; g_waveEnd = 1440;
     g_spawnNear = 640; g_crowdFar = 832; g_wakeCam = 1 << 30;
 }
+// The launch options -21:9 (a stretched picture, the usual tip on Steam), -16:10 and -4:3 would keep the game from starting in 16:9: ignored on a wide screen
+static int g_noOddShape = 0;
+static bool WideScreen() { return GetSystemMetrics(SM_CXSCREEN) * 9.0 > GetSystemMetrics(SM_CYSCREEN) * 16.2 && !SimHas("169"); }
 static bool SetupSize(int w, int h) {
     LimitsOff();
+    if (WideScreen() && G<int>(0x11ae538)) LogLine("launch option for another picture shape (%d wide): ignored", G<int>(0x11ae538));
     int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
     if (SimHas("169")) sx = sy * 16 / 9;                        // test: how the installed mod behaves on a 16:9 screen
 #ifdef UW_HOST_TEST
@@ -1090,6 +1257,13 @@ static void PlanConst(uint32_t va, const char* opcode, int n, uint32_t target, f
     memcpy(x.bytes, &mine, 4);
     g_patches.push_back(x);
 }
+static void PlanGlobal(uint32_t va, int n, uint32_t target, void* mine) {     // the address in an instruction -> our variable
+    uint8_t* p = VA(va);
+    if (*(uint8_t**)(p + n) != VA(target)) { Fail(va, "does not read the expected variable"); return; }
+    Patch x = { va + (uint32_t)n, 4, {} };
+    memcpy(x.bytes, &mine, 4);
+    g_patches.push_back(x);
+}
 static void PlanInt(uint32_t va, int value, int mine) {        // number inside an instruction -> our number
     if (*(int*)VA(va) != value) { Fail(va, "has another number"); return; }
     Patch x = { va, 4, {} };
@@ -1134,6 +1308,18 @@ bool InstallMod() {
         if (n != g.count) Fail(g.target, "has another number of calls");
     }
     for (int i = 0; i < kWrapCount; i++) { g_wrapFn[i] = VA(kWraps[i].target); PlanCall(kWraps[i].va, kWraps[i].target, kWrapThunks[i]); }
+    g_textFn = VA(0x41b9b0);
+    for (auto& g : kTextGroups) {
+        int n = 0;
+        for (uint32_t va = g.from; va < g.to - 5; va++) {
+            uint8_t* p = VA(va);
+            if (p[0] == 0xe8 && p + 5 + *(int*)(p + 1) == VA(g.target)) { PlanCall(va, g.target, TextThunk); n++; }
+        }
+        if (n != g.count) Fail(g.from, "has another number of texts");
+    }
+    *(void**)&o_ApplySize = VA(0x402fc0); *(void**)&o_WindowSize = VA(0x77acc0);
+    for (uint32_t va : { 0x437d7bu, 0x7102e4u, 0x40315du, 0x43480du, 0x70fccdu, 0x4031f6u }) PlanCall(va, 0x402fc0, H_ApplySize);
+    if (WideScreen()) PlanGlobal(0x437cbf, 2, 0x11ae538, &g_noOddShape);
     PlanCall(0x437d18, 0x774780, H_SetGraphMode);
     PlanCall(0x759ce9, 0x773290, H_MakeScreen);
     for (uint32_t va : { 0x73b7f8u, 0x73d1bfu, 0x757f1cu, 0x757fc7u, 0x75803fu, 0x7586aau, 0x759cf5u }) PlanCall(va, 0x7740e0, H_SetScreen);
@@ -1189,11 +1375,14 @@ void TestFns(void* area, void* size) { *(void**)&o_SetArea = area; *(void**)&o_G
 void TestDraw(int op, int* a, uint32_t ra) { OnDraw(op, a, VA(ra)); }
 void TestPhase(int what) {
     switch (what) { case 0: FrameStart(); break; case 1: WorldBegin(); g_worldFrame = true; break; case 2: BeginBg(false); break; case 3: EndBg(); break; case 4: FrameEnd(); break;
-    case 5: g_forced = true; g_force = PH_HUD; break; case 6: g_forced = false; break; }
+    case 5: g_forced = true; g_force = PH_HUD; break; case 6: g_forced = false; break; case 8: g_doors = true; break; case 9: g_doors = false; break; }
 }
 #endif
 #ifdef UW_HOST_TEST
 void TestWrapFn(int n, void* f) { g_wrapFn[n] = f; }
 void TestMask(void* f) { *(void**)&o_FillMask = f; }
+uint32_t TestParamVa() { return D_PARAM; }
 void TestFree(void* f) { g_freeFn = f; }
+void TestText(void* f) { g_textFn = f; }
+void TestSize(void* apply, void* size) { *(void**)&o_ApplySize = apply; *(void**)&o_WindowSize = size; }
 #endif

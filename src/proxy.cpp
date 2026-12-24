@@ -20,7 +20,17 @@ void LoadRealDll() {
     UINT n = GetSystemDirectoryW(path, MAX_PATH);
     if (!n || n > MAX_PATH - 20) return;
     lstrcatW(path, L"\\winmm.dll");
-    HMODULE real = LoadLibraryW(path);
+    HMODULE real = LoadLibraryW(path), self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&g_procs, &self);
+    if (real && real == self) {     // Windows' developer setting DevOverrideEnable: the DLL of the game folder is taken even for a full path
+        BYTE* params = *(BYTE**)((BYTE*)__readfsdword(0x30) + 0x10);        // PEB -> ProcessParameters -> Flags
+        DWORD& flags = *(DWORD*)(params + 8);
+        const DWORD old = flags;
+        flags &= ~0x1000u;          // RTL_USER_PROC_DLL_REDIRECTION_LOCAL
+        real = LoadLibraryW(path);
+        flags = old;
+        if (real == self) return;   // no sound timer functions rather than an endless loop
+    }
     if (!real) return;
     for (int i = 0; i < kCount; i++) g_procs[i] = GetProcAddress(real, kExports[i].name ? kExports[i].name : (LPCSTR)(uintptr_t)kExports[i].ord);
 }

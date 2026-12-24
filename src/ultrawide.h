@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#define UW_VERSION "1.0.0"
+#define UW_VERSION "1.0.1"
 
 struct Config {
     bool enabled = true, log = true, debug = false;
@@ -33,6 +33,7 @@ struct State {
 };
 extern State g_uw;
 void HudRecalc();
+int TextShiftOf(double x0, double x1);
 bool CodeReady();
 bool InstallMod();            // false: nothing was changed
 

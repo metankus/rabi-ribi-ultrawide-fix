@@ -37,7 +37,8 @@ screen the game looks exactly like the original.
 1. Open the game folder: in Steam, right-click Rabi-Ribi > Manage >
    Browse local files.
 2. Copy winmm.dll and ultrawide.ini into that folder, next to rabiribi.exe.
-3. Start the game. Borderless or fullscreen in the game's options fills the
+3. Start the game from Steam, with the Steam Overlay enabled (see FAQ).
+   Borderless or fullscreen in the game's options fills the
    screen. With the mod, fullscreen is shown as a borderless window, because
    monitors have no display mode for the wide picture.
 
@@ -79,7 +80,9 @@ The mod does not modify any game files or saves.
    code but are untested.
    ```
 - Made for the Steam version of Rabi-Ribi (Windows, version 2.0.1, Steam build
-  21687764). Other versions are not supported.
+  21687764), with and without its DLCs. Other versions are not supported.
+- The mod ignores the game's own launch options -21:9, -16:10 and -4:3 (checked
+  in the code only). You do not need them: remove them.
 - The ultrawide screen must be the main display in Windows.
 - Do not combine it with another mod that also uses a winmm.dll file.
 - Linux / Steam Deck (Proton), untested: set the game's launch options to
@@ -97,10 +100,20 @@ The mod does not modify any game files or saves.
    ```
    moving them would change the fights.
    ```
+- A few small arenas have no walls: there the edge of the original 16:9 picture
+  may stop you a little before the edge of the wide one.
 - Shops, the ending credits and the menus with a gamepad were not looked at in
   the game. They are drawn by the same code as the other menus.
 
 ## FAQ
+
+**Nothing changes and there is no ultrawide_log.txt in the game folder.**
+
+The mod was not loaded. Start the game from Steam (not rabiribi.exe itself)
+and keep the Steam Overlay enabled: Steam > Rabi-Ribi > Properties >
+General. When rabiribi.exe was started directly, Steam loaded the Windows
+winmm.dll first and the mod stayed out; the same is to be expected with the
+overlay switched off (not tested).
 
 **My antivirus complains about winmm.dll.**
 
@@ -129,6 +142,27 @@ The source code can be built with Visual Studio 2022 (C++ x86 build tools) by
 running build.bat; the result is build\winmm.dll.
 
 ## Changes
+
+### 1.0.1
+
+- Fixed: the name and description shown when you find an item were torn apart.
+- Fixed: a bright strip at the right edge of the 16:9 picture on that screen.
+  Its rays, rings and dark backdrop now cover the whole width.
+- Fixed: the black squares that close and open the picture when you go through
+  a door covered only the 16:9 part.
+- Fixed: the black change to a one-screen room left the HUD beside it visible.
+- Fixed: "Save" in the options made the borderless window smaller.
+- Fixed: a part of the pause menu was visible beside the options page in
+  one-screen rooms.
+- Checked with the DLCs: backgrounds, cut-in, Cocoa's HUD and game over screen.
+  Fixed: a gap in the floor of one background near the sides.
+- The launch options -21:9, -16:10 and -4:3 are ignored; they switched the mod
+  off (checked in the code only).
+- The "memories" backgrounds of a DLC cost the mod about half the time per
+  frame they did.
+- Readme: start the game from Steam with the Steam Overlay enabled.
+- Safer: protection against a crash at startup with a rare Windows developer
+  setting (DevOverrideEnable).
 
 ### 1.0.0
 
