@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#define UW_VERSION "1.0.1"
+#define UW_VERSION "1.0.2"
 
 struct Config {
     bool enabled = true, log = true, debug = false;

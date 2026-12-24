@@ -367,6 +367,8 @@ static float g_textLimit = 1279.0f, g_colLimit = 1280.0f, g_objMin = 0.0f, g_obj
 static float g_tileRadius = 853.33331f;                        // tiles further from the middle of the 16:9 picture are not drawn
 static int g_bigL = 13, g_bigR = 14;                            // columns searched for big decorations outside the picture
 static int g_cols = 1, g_glowMin = -16, g_glowMax = 1296, g_labelMin = -32, g_labelMax = 1312;
+static int g_edge = 0, g_lineMin = -96, g_lineMax = 1376, g_beamMin = -1, g_beamMax = 1281, g_line45 = 45, g_line70 = 70;
+static void* g_pointFn; static uint8_t* g_curved; static int* g_camX;
 static int g_spawnNear = 640; static float g_crowdFar = 832.0f;  // town crowd: created when its place is nearer to the middle than this, removed when farther
 static double g_wakeLo = 0, g_wakeHi = 0; static int g_wakeCam = 1 << 30; static void* g_onScreen;     // part of the room in the last picture, in 16:9 game pixels (0..1280 = the game's own view)
 static int g_waveIdx = -2, g_waveX = -48, g_waveEnd = 1440;    // lava wave of a boss: columns of 24 pixels, first number, first and last x
@@ -541,11 +543,11 @@ struct Timed { LONGLONG t; Timed() : t(g_cfg.debug ? Now() : 0) {} ~Timed() { if
 // Test commands. The map of the area is in memory: event numbers per 64x64 tile (500x200), background id per 1280x720 cell.
 struct Hold { uint32_t va; char type; double v; };
 static float g_panY = 0;
-static std::vector<Hold> g_holds;                               // hold: written every frame; va < 10000 = offset in the player's record
+static std::vector<Hold> g_holds;                               // hold: written every frame; va < 100000 = offset in the player and object records
 static void Poke(const Hold& x) {
     uint8_t* pl = G<uint8_t*>(G_PLAYERS);
-    if (x.va < 0x10000 && !pl) return;
-    uint8_t* p = x.va < 0x10000 ? pl + G<int>(G_PLAYER) * PLAYER_SIZE + x.va : VA(x.va);
+    if (x.va < 0x100000 && !pl) return;
+    uint8_t* p = x.va < 0x100000 ? pl + G<int>(G_PLAYER) * PLAYER_SIZE + x.va : VA(x.va);
     if (x.type == 'f') *(float*)p = (float)x.v; else if (x.type == 's') *(int16_t*)p = (int16_t)x.v; else if (x.type == 'b') *p = (uint8_t)x.v; else *(int*)p = (int)x.v;
 }
 // "births": logs every object at the moment it starts or stops to exist, and its distance from the middle of the wide picture (it shows 860 to each side)
@@ -625,8 +627,8 @@ static void DebugCommand(char* c) {
     }
     else if (!strncmp(c, "free", 4)) g_holds.clear();
     else if (sscanf(c, "peek %x", &va) == 1) {
-        if (va >= 0x10000 || pl) {
-            int* p = (int*)(va < 0x10000 ? pl + G<int>(G_PLAYER) * PLAYER_SIZE + va : VA(va));
+        if (va >= 0x100000 || pl) {
+            int* p = (int*)(va < 0x100000 ? pl + G<int>(G_PLAYER) * PLAYER_SIZE + va : VA(va));
             LogLine("[peek] %x: %d %d %d %d (%g %g %g %g)", va, p[0], p[1], p[2], p[3], *(float*)p, *(float*)(p + 1), *(float*)(p + 2), *(float*)(p + 3));
         }
     } else if (!strncmp(c, "objs", 4) && pl) {                  // living objects near the player
@@ -732,7 +734,7 @@ static void __cdecl OnDraw(int op, int* a, uint8_t* ret) {
     if (op == OP_SAVE) { ShiftX(op, a, M); return; }            // thumbnail of a save slot
     int sheet = ra >= 0x407810 && ra < 0x408aa0 ? G<int16_t>(G_SHEET) : -1;
     if (g_dumpNow) LogLine("[draw] %-8s %06X ph%d sheet %d src %d,%d %dx%d args %d %d %d %d blend %d/%d bright %06X by %06X", kOps[op].name, ra, ph, sheet, G<int16_t>(G_SRCX), G<int16_t>(G_SRCY),
-        G<int16_t>(G_SRCW), G<int16_t>(G_SRCH), a[0], a[1], a[2], a[3], G<int>(D_BLEND), G<int>(D_PARAM), G<uint32_t>(D_BRIGHT), DrawnBy(a));
+        G<int16_t>(G_SRCW), G<int16_t>(G_SRCH), a[0], a[1], a[2], a[3], G<int>(D_BLEND), G<int>(D_PARAM), G<uint32_t>(D_BRIGHT), DrawnBy(a)); if (g_dumpNow && op == OP_ROTA3) LogLine("[draw3] sheet %d scale %.2f x %.2f angle %.2f", sheet, AsF(a[4]), AsF(a[5]), AsF(a[6]));
     if (g_hide >= 0 && sheet == g_hide) a[0] += 100000, a[2] += op == OP_EXTEND ? 100000 : 0;
     if (ra >= 0x4246f0 && ra < 0x424a00) {                      // closing circle around the player
         int s = g_worldFrame ? g_uw.shift : M;
@@ -854,7 +856,9 @@ static void __cdecl OnDraw(int op, int* a, uint8_t* ret) {
         Area(0, wide);
         return;
     }
-    Area(M, M + W);
+    Box b = BoxOf(op, a);
+    bool cutIn = sheet >= 0 && g_worldFrame && G<int>(0x1b23f4c) > 0 && b.y1 - b.y0 > g_uw.h / 2;     // big portrait sliding across during a character cut-in: not cut at the 16:9 edge
+    Area(cutIn ? g_uw.visL : M, cutIn ? g_uw.visR : M + W);
     ShiftX(op, a, M);
 }
 
@@ -1020,7 +1024,7 @@ static void FrameEnd() {
 }
 
 static void __cdecl WrapPre(int n) {
-    if (!g_uw.active) return;
+    if (!g_uw.active) { if (g_cfg.debug && kWraps[n].kind == K_FRAME) DebugPoll(GetTickCount()); return; }   // test commands also work in the 16:9 comparison
     Kind k = kWraps[n].kind;
     if (k == K_FRAME) { FrameStart(); return; }
     if (g_sp < 16) g_stack[g_sp] = { g_force, g_forced, g_cullWide };
@@ -1062,17 +1066,21 @@ static void* const kWrapThunks[] = { W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10
 static_assert(_countof(kWrapThunks) == _countof(kWraps), "one thunk per call");
 
 // ---- limits inside the object code
-static __declspec(naked) void ColsA() {     // 5FDEC1: dec ecx; cvtdq2ps xmm0,xmm0; addss xmm1,xmm0
+// First column of the ground tiles, more of them to the left. Both hooks sit where ALL ways to the loop meet: the game skips its own "one column
+// more" in a boss fight with a fixed camera and undoes it with the lowest effects option (1.0.1 changed that place: no tiles on the left there).
+static __declspec(naked) void ColsA() {     // 5FDF10: xor esi,esi; mov [ebp-30h],0EEh   (ecx = first column)
     __asm { sub ecx, g_cols
-        cvtdq2ps xmm0, xmm0
-        addss xmm1, xmm0
+        inc ecx
+        xor esi, esi
+        mov dword ptr [ebp - 0x30], 0xee
         ret }
 }
-static __declspec(naked) void ColsB() {     // 5FF970: inc ebx; dec esi; dec ecx; mov [ebp-1Ch],ebx
-    __asm { inc ebx
-        sub esi, g_cols
-        dec ecx
-        mov [ebp - 0x1c], ebx
+static __declspec(naked) void ColsB() {     // 5FF998: movzx edx,cx; xor ecx,ecx; test si,si   (si = first column; the flags are read after it)
+    __asm { sub esi, g_cols
+        inc esi
+        movzx edx, cx
+        xor ecx, ecx
+        test si, si
         ret }
 }
 static __declspec(naked) void BigL() {      // 5FC840: sub esi, 13; cvtdq2ps xmm0, xmm0
@@ -1143,6 +1151,55 @@ static __declspec(naked) void Wake() {      // 5f8f1f: call 40c5b0(1, 1, x, y); 
     yes:
         ret }
 }
+// Beams of bosses are laid piece by piece until the edge of the 16:9 picture, the thin aiming lines before them are cut there too: up to the wide edge.
+static __declspec(naked) void BeamOn() {    // 40c570(x = ecx, y = edx, margin): is the point on the screen; the extra pixels count as the edge
+    __asm { test ecx, ecx
+        jge right_
+        add ecx, g_edge
+        jle go
+        xor ecx, ecx
+        jmp go
+    right_:
+        cmp ecx, 1280
+        jle go
+        sub ecx, g_edge
+        cmp ecx, 1280
+        jge go
+        mov ecx, 1280
+    go:
+        jmp g_pointFn }
+}
+#define RANGE(name, reg, lo, hi) static __declspec(naked) void name() { __asm { __asm cmp reg, lo __asm jl out_ __asm cmp reg, hi __asm ret \
+    __asm out_: __asm push eax __asm xor eax, eax __asm cmp eax, -1 __asm pop eax __asm ret } }     // "greater" when outside
+RANGE(LineEax, eax, g_lineMin, g_lineMax)
+RANGE(LineEdx, edx, g_lineMin, g_lineMax)
+RANGE(BeamEcx, ecx, g_beamMin, g_beamMax)
+static __declspec(naked) void LineLen() {   // 4308ac: inc ebx; mov [ebp-1ch], ebx; cmp ebx, esi (number of pieces; esi is loaded again afterwards)
+    __asm { inc ebx
+        mov [ebp - 0x1c], ebx
+        push eax
+        mov eax, g_curved
+        cmp byte ptr [eax], 0
+        pop eax
+        jne plain                           // this boss bends its lines piece by piece
+        cmp esi, 45
+        jne n70
+        mov esi, g_line45
+        jmp plain
+    n70:
+        cmp esi, 70
+        jne plain
+        mov esi, g_line70
+    plain:
+        cmp ebx, esi
+        ret }
+}
+static __declspec(naked) void EdgeL4b() { __asm { neg ecx __asm lea eax, [ecx - 0x20] __asm sub eax, g_edge __asm ret } }
+static __declspec(naked) void EdgeR4b() { __asm { lea eax, [ecx + 0x520] __asm add eax, g_edge __asm ret } }
+static __declspec(naked) void EdgeL4c() { __asm { mov eax, g_camX __asm mov eax, [eax] __asm add eax, g_edge __asm ret } }
+static __declspec(naked) void EdgeR4c() { __asm { add eax, 0x500 __asm add eax, g_edge __asm ret } }
+static __declspec(naked) void EdgeL6c() { __asm { add edx, 5 __asm sub edx, g_edge __asm cvtsi2ss xmm0, edx __asm ret } }
+static __declspec(naked) void EdgeR6c() { __asm { add eax, 0x4fb __asm add eax, g_edge __asm ret } }
 static __declspec(naked) void SpawnNear() { // 5a026f: cmp eax, 640
     __asm { cmp eax, g_spawnNear
         ret }
@@ -1156,6 +1213,7 @@ static void LimitsOff() {
     g_glowMin = -16; g_glowMax = 1296; g_labelMin = -32; g_labelMax = 1312;
     g_waveIdx = -2; g_waveX = -48; g_waveEnd = 1440;
     g_spawnNear = 640; g_crowdFar = 832; g_wakeCam = 1 << 30;
+    g_edge = 0; g_lineMin = -96; g_lineMax = 1376; g_beamMin = -1; g_beamMax = 1281; g_line45 = 45; g_line70 = 70;
 }
 // The launch options -21:9 (a stretched picture, the usual tip on Steam), -16:10 and -4:3 would keep the game from starting in 16:9: ignored on a wide screen
 static int g_noOddShape = 0;
@@ -1180,13 +1238,15 @@ static bool SetupSize(int w, int h) {
     g_uw.visR = g_uw.wide; g_uw.shift = g_uw.m;
     int e = (int)ceil(2 * g_uw.ml);
     g_cols = 1 + (e + 63) / 64;
-    g_colLimit = 1280.0f + 64.0f * (g_cols - 1);
+    g_colLimit = 1280.0f + 64.0f * g_cols;                      // one more than needed: a fixed boss camera with the lowest effects option draws one less
     g_bigL = 12 + g_cols; g_bigR = 13 + g_cols;
     g_tileRadius = (float)std::max(853.33331, sqrt((768.0 + e) * (768.0 + e) + 488.0 * 488.0));
     g_glowMin = -16 - e; g_glowMax = 1296 + e; g_labelMin = -32 - e; g_labelMax = 1312 + e;
     g_objMin = (float)-e; g_objMax = 1280.0f + e;
     g_spawnNear = 640 + e + 160;                                // same place, only earlier: 96 = how far they are spread, 64 = half a character
     g_crowdFar = (float)(g_spawnNear + 192);                    // the game's own gap between the two: nobody is removed right after appearing
+    g_edge = e; g_lineMin = -96 - e; g_lineMax = 1376 + e; g_beamMin = -1 - e; g_beamMax = 1281 + e;
+    g_line45 = (1280 + e + 720) / 18 + 1; g_line70 = (1280 + e + 720) / 20 + 1;   // pieces of 18 and 20 px: across the whole picture from any corner (drawing stops at the edge)
     g_uw.active = true;
     HudRecalc();
     LogLine("mod active: picture %dx%d -> %dx%d (screen %dx%d), %d more pixels on each side, HUD %s moved by %d", w, h, g_uw.wide, h, sx, sy, g_uw.m, HudModeName(), g_uw.hudShift);
@@ -1327,14 +1387,29 @@ bool InstallMod() {
     g_freeFn = VA(0x761fc0);
     for (uint32_t va : { 0x407679u, 0x4077c2u, 0x40b9f4u }) PlanCall(va, 0x761fc0, FreeThunk);
     for (uint32_t va : { 0x41c3feu, 0x41c44cu }) PlanCall(va, 0x7b8050, H_FillMask);
-    PlanCode(0x5fdec1, "\x49\x0f\x5b\xc0\xf3\x0f\x58\xc8", 8, ColsA);
-    PlanCode(0x5ff970, "\x43\x4e\x49\x89\x5d\xe4", 6, ColsB);
+    PlanCode(0x5fdf10, "\x33\xf6\xc7\x45\xd0\xee\x00\x00\x00", 9, ColsA);
+    PlanCode(0x5ff998, "\x0f\xb7\xd1\x33\xc9\x66\x85\xf6", 8, ColsB);
     PlanCode(0x447780, "\x83\xf8\xf0\x7c\x14\x3d\x10\x05\x00\x00", 10, RangeEax);
     PlanCode(0x48d320, "\x83\xf9\xe0\x0f\x8c\x84\x01\x00\x00\x81\xf9\x20\x05\x00\x00", 15, RangeEcx);
     PlanCode(0x4891f0, "\xb8\xfe\xff\xff\xff\xc7\x45\xfc\xd0\xff\xff\xff", 12, WaveL);
     PlanCode(0x489388, "\x81\xff\xa0\x05\x00\x00", 6, WaveR);
     for (uint32_t va : { 0x48954au, 0x48971cu }) PlanInt(va, 1280, 2560);       // the same boss: its beam, 1280 long to the right or left
     for (uint32_t va : { 0x489623u, 0x489711u }) PlanInt(va, -1280, -2560);
+    g_pointFn = VA(0x40c570); g_curved = VA(0x1b240a4); g_camX = (int*)VA(G_CAMX);
+    for (uint32_t va : { 0x4ad9d9u, 0x4b5191u, 0x4ccbe5u, 0x506464u, 0x516f8cu, 0x54d4d3u, 0x5d6c89u, 0x649cceu, 0x67baacu, 0x685001u, 0x6cab9bu, 0x6cb88bu }) PlanCall(va, 0x40c570, BeamOn);
+    PlanCode(0x523980, "\x83\xf9\xff\x0f\x8c\x8e\x00\x00\x00\x81\xf9\x01\x05\x00\x00", 15, BeamEcx);
+    PlanCode(0x5b06fa, "\x83\xf9\xff\x7c\x14\x81\xf9\x01\x05\x00\x00", 11, BeamEcx);
+    PlanCode(0x4b527a, "\xf7\xd9\x8d\x41\xe0", 5, EdgeL4b);
+    PlanCode(0x4b528b, "\x8d\x81\x20\x05\x00\x00", 6, EdgeR4b);
+    if (*VA(0x4ccc30) != 0xa1 || *(uint8_t**)VA(0x4ccc31) != VA(G_CAMX)) Fail(0x4ccc30, "does not read the camera");
+    else PlanCode(0x4ccc30, (const char*)VA(0x4ccc30), 5, EdgeL4c);
+    PlanCode(0x4ccc44, "\x05\x00\x05\x00\x00", 5, EdgeR4c);
+    for (uint32_t va : { 0x6ca9abu, 0x6cb761u }) PlanCode(va, "\x83\xc2\x05\xf3\x0f\x2a\xc2", 7, EdgeL6c);
+    for (uint32_t va : { 0x6ca9cau, 0x6cb780u }) PlanCode(va, "\x05\xfb\x04\x00\x00", 5, EdgeR6c);
+    PlanCode(0x430596, "\x83\xf8\xa0\x0f\x8c\xda\x00\x00\x00\x3d\x60\x05\x00\x00", 14, LineEax);
+    PlanCode(0x430838, "\x83\xfa\xa0\x7c\x15\x81\xfa\x60\x05\x00\x00", 11, LineEdx);
+    PlanCode(0x430886, "\x83\xfa\xa0\x7c\x21\x81\xfa\x60\x05\x00\x00", 11, LineEdx);
+    PlanCode(0x4308ac, "\x43\x89\x5d\xe4\x3b\xde", 6, LineLen);
     PlanCode(0x5fc840, "\x83\xee\x0d\x0f\x5b\xc0", 6, BigL);
     PlanCode(0x5fc864, "\x83\xc1\x0e\x8b\xc1", 5, BigR);
     PlanConst(0x5fe04d, "\xf3\x0f\x59\x15", 4, 0xaa4bc4, 853.33331f, &g_tileRadius);

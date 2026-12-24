@@ -95,6 +95,9 @@ The mod does not modify any game files or saves.
 
 ## Known limits
 
+- Boss beams and their aiming lines, which the game ends at the edge of the 16:9
+  picture, go on to the edge of the wide one (seen in the game with two bosses,
+  the others checked in the code only).
 - In wide rooms some boss attacks start at the edge of the original 16:9
   picture, so you can see them appear inside the wide one. This is on purpose:
    ```
@@ -142,6 +145,16 @@ The source code can be built with Visual Studio 2022 (C++ x86 build tools) by
 running build.bat; the result is build\winmm.dll.
 
 ## Changes
+
+### 1.0.2
+
+- Fixed: in boss fights with a fixed camera (e.g. Ribbon) the ground was missing
+  on the left side of the wide picture. The lowest effects option had the same
+  problem.
+- Fixed: Ribbon's laser beams and aiming lines ended at the edge of the 16:9
+  picture. The beams of other bosses are changed in the same way.
+- Fixed: the big portrait shown before a boss attack was cut at the edge of the
+  16:9 picture.
 
 ### 1.0.1
 
