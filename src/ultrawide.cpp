@@ -141,7 +141,7 @@ static void FullWidth(int* a) { Fill(a, 0, g_uw.wide); }
 
 // ---- backgrounds: recorded draw calls, continued on the sides
 enum { SHEET_SOLID = 238, SHEET_EDGES = 262, SHEET_LOWHP = 107, SHEET_FRAME = 188, SHEET_PAPER = 185, SHEET_ROOM = 114, SHEET_MENU = 115 };
-struct Rec { int op; int a[11]; PenState s; int sheet, srcw; Box b; uint32_t key, look; float period; int nLeft, nRight, fromLeft, fromRight; bool full; uint32_t src, same; int waveA, waveB; bool shortEnd; };
+struct Rec { int op; int a[11]; PenState s; int sheet, srcw; Box b; uint32_t key, look; float period; int nLeft, nRight, fromLeft, fromRight; bool full; uint32_t src, same; int waveA, waveB; bool shortEnd; float trueW; };
 static std::vector<Rec> g_rec;
 static std::vector<int> g_order;
 static bool g_recOn = false, g_weather = false, g_recFull = false;
@@ -166,6 +166,7 @@ static void Record(int op, const int* a, int sheet) {
     r.sheet = sheet;
     r.srcw = sheet >= 0 ? G<int16_t>(G_SRCW) : 9999;
     r.b = BoxOf(op, a);
+    r.trueW = sheet >= 0 && op == OP_EXTEND && a[2] > a[0] && r.srcw > 16 ? G<float>(G_SCALEX) : 0;
     uint32_t h = Mix(op, sheet);
     if (sheet >= 0) { h = Mix(h, G<int16_t>(G_SRCX)); h = Mix(h, G<int16_t>(G_SRCY)); h = Mix(h, G<int16_t>(G_SRCW)); h = Mix(h, G<int16_t>(G_SRCH)); }
     r.src = h;
@@ -175,6 +176,39 @@ static void Record(int op, const int* a, int sheet) {
     r.look = Mix(h, G<int>(G_BGID)) | 1;
     h = Mix(h, (int)r.b.y0); h = Mix(h, (int)r.b.y1); r.same = Mix(h, r.s.blend); r.key = Mix(r.same, r.s.param);
     g_rec.push_back(r);
+}
+
+// The game rounds both ends of a tile up on their own. A tile of 2415 game pixels is 3622.5 wide at 1080p: while the camera zooms, one pixel
+// between two of them often stays empty, or two translucent ones overlap by one (a dark or light line from top to bottom). The game covers
+// that itself only for opaque tiles. A gap of more than one game pixel is part of the art and stays.
+// near_: distance on the screen between the end of one tile and the start of the next; exact: the same before rounding. Returns how far the start moves.
+static int SeamFix(int near_, double exact, double zoom, bool translucent) {
+    if (fabs(exact) >= 0.99 * zoom) return 0;
+    return near_ > 0 || translucent ? -near_ : 0;
+}
+static double WorldZoom() {                                     // as in the game's 0x408aa0
+    double z = G<uint8_t>(G_ZOOMOFF) ? 1 : G<float>(G_ZOOM), f = G<float>(G_FACTOR);
+    if (!(z > 0.05 && z < 20)) z = 1;
+    return f > 1 && f < 20 ? z / f : z;
+}
+struct Tile { uint32_t src; int blend, param, a[4]; double x, y, w, h; };
+static Tile g_tiles[32];                                        // the last pieces of this background; a column or row of it has up to 17
+static int g_tileN = 0;
+static void CloseSeams(int* a) {                                // a = the game's own picture coordinates of a sprite (0x407810, mode 1)
+    Tile t = { 0, G<int>(D_BLEND), G<int>(D_PARAM), { a[0], a[1], a[2], a[3] }, G<float>(0x1473638), G<float>(0x1ac0054), G<float>(G_SCALEX), G<float>(G_SCALEY) };
+    if (G<int16_t>(G_SRCW) <= 16 || G<int16_t>(G_SRCH) <= 16 || !(t.w > 0) || !(t.h > 0)) return;
+    t.src = Mix(Mix(Mix(Mix(G<int16_t>(G_SHEET), G<int16_t>(G_SRCX)), G<int16_t>(G_SRCY)), G<int16_t>(G_SRCW)), G<int16_t>(G_SRCH));
+    const double zoom = WorldZoom();
+    const bool translucent = t.param < 250;                     // from 250 on the game makes them overlap on purpose
+    int dx = 0, dy = 0;
+    for (int i = std::max(0, g_tileN - 32); i < g_tileN && !(dx && dy); i++) {
+        const Tile& o = g_tiles[i % 32];
+        if (o.src != t.src || o.blend != t.blend || o.param != t.param || fabs(o.w - t.w) > 0.01 || fabs(o.h - t.h) > 0.01) continue;
+        if (!dx && o.a[1] == t.a[1] && o.a[3] == t.a[3]) dx = SeamFix(t.a[0] - o.a[2], t.x - o.x - o.w, zoom, translucent);
+        if (!dy && o.a[0] == t.a[0] && o.a[2] == t.a[2]) dy = SeamFix(t.a[1] - o.a[3], t.y - o.y - o.h, zoom, translucent);
+    }
+    g_tiles[g_tileN++ % 32] = t;
+    a[0] += dx; a[1] += dy;
 }
 
 // The game cuts one temporary picture out of a sheet per draw call and frees it before the next one; the recorded calls still need them.
@@ -304,6 +338,7 @@ static void FindGhosts() {
 }
 
 static bool g_dump = false, g_dumpNow = false;
+static uint32_t g_iqKey;                                        // interp.inl: which background piece a copy on the sides belongs to
 static void DrawSide(int l, int r) {
     if (r <= l) return;
     Area(l, r);
@@ -319,6 +354,7 @@ static void DrawSide(int l, int r) {
     auto visible = [&](const Box& b, double dx) { return b.x1 + dx + M > l && b.x0 + dx + M < r; };
     for (const Rec& e : g_rec) {
         SetState(e.s);
+        g_iqKey = Mix(e.look, l < M) | 1;
         if (e.full && e.op == OP_EXTEND && e.srcw <= 64) {      // plain colour or a gradient from top to bottom
             int a[11];
             memcpy(a, e.a, sizeof a);
@@ -328,10 +364,26 @@ static void DrawSide(int l, int r) {
         }
         if (visible(e.b, 0)) put(e.op, e.a, 0);
         if (e.period > 0) {
-            for (int k = e.fromLeft; k <= e.nLeft; k++) { int dx = -(int)floor(k * e.period + 0.5); if (visible(e.b, dx)) put(e.op, e.a, dx); }
+            const bool tight = e.trueW > 0 && fabs(e.period - e.trueW) <= 1.01;     // the tiles touch: so do the copies (SeamFix)
+            auto step = [&](int k) { return (int)floor(k * e.period + 0.5); };
+            const int apart = (int)(e.b.x0 - e.b.x1);
+            auto seam = [&](int k) { return tight ? SeamFix(step(k) - step(k - 1) + apart, 0, 1, e.s.param < 250) : 0; };      // the k-th copy and the one before it
+            for (int k = e.fromLeft; k <= e.nLeft; k++) {
+                int dx = -step(k), c[11];
+                if (!visible(e.b, dx)) continue;
+                memcpy(c, e.a, sizeof c);
+                c[2] -= seam(k) * (e.op == OP_EXTEND);          // here the copy lies left of its neighbour: its right end moves
+                put(e.op, c, dx);
+            }
             bool gap = e.shortEnd && l >= M + W;                // the row stops inside the game's own picture: go on from there
             if (gap) Area(M + (int)ceil(e.b.x1), r);
-            for (int k = e.fromRight; k <= e.nRight; k++) { int dx = (int)floor(k * e.period + 0.5); if (gap || visible(e.b, dx)) put(e.op, e.a, dx); }
+            for (int k = e.fromRight; k <= e.nRight; k++) {
+                int dx = step(k), c[11];
+                if (!gap && !visible(e.b, dx)) continue;
+                memcpy(c, e.a, sizeof c);
+                c[0] += seam(k) * (e.op == OP_EXTEND);
+                put(e.op, c, dx);
+            }
             if (gap) Area(l, r);
         } else if (e.waveA >= 0) {                              // turned by 180 degrees around the end of the wave: height and slope go on
             const Rec& end = g_rec[l < M ? e.waveA : e.waveB];
@@ -356,6 +408,7 @@ static void DrawSide(int l, int r) {
             if (wrap) { if (visible(e.b, -W)) put(e.op, e.a, -W); if (visible(e.b, W)) put(e.op, e.a, W); }
         }
     }
+    g_iqKey = 0;
 }
 
 // ---- phases of a frame
@@ -392,6 +445,7 @@ static Phase CurPhase() {
 static void BeginBg(bool weather) {
     if (g_bgDepth++) return;
     g_weather = weather;
+    g_tileN = 0;
     g_rec.clear();
     g_recFull = false;
     static int lastBg = -1;
@@ -603,6 +657,7 @@ static void Births() {
         old[i] = id;
     }
 }
+static int g_iqMode, g_iqVerify, g_iqShots;
 static void DebugCommand(char* c) {
     uint8_t* pl = G<uint8_t*>(G_PLAYERS);
     float* pos = pl ? (float*)(pl + G<int>(G_PLAYER) * PLAYER_SIZE + 0x14) : nullptr;
@@ -626,6 +681,9 @@ static void DebugCommand(char* c) {
         g_hidden = x != 0; g_vis.clear(); memset(g_seen, 0, sizeof g_seen);
     }
     else if (!strncmp(c, "free", 4)) g_holds.clear();
+    else if (sscanf(c, "iq %d", &x) == 1) g_iqMode = x;
+    else if (sscanf(c, "iqv %d", &x) == 1) g_iqVerify = x;
+    else if (sscanf(c, "iqs %d", &x) == 1) g_iqShots = x;
     else if (sscanf(c, "peek %x", &va) == 1) {
         if (va >= 0x100000 || pl) {
             int* p = (int*)(va < 0x100000 ? pl + G<int>(G_PLAYER) * PLAYER_SIZE + va : VA(va));
@@ -766,6 +824,14 @@ static void __cdecl OnDraw(int op, int* a, uint8_t* ret) {
             Box b = BoxOf(op, a);
             if (b.x0 <= tol && b.x0 > -tol && b.x1 >= W - tol && b.x1 < W + tol) { bool turned = a[0] > a[2]; a[0] = turned ? W + OVER : -OVER; a[2] = turned ? -OVER : W + OVER; }
         }
+        // The black under a background may end up to 60 pixels before the edge while the camera zooms; its last column and row show the lighter neighbour of the sheet.
+        if (op == OP_EXTEND && black && g_recOn && g_rec.empty() && a[0] < a[2] && a[1] < a[3]) {
+            const double near_ = 40 * g_uw.scale;
+            if (a[0] <= near_ && a[2] >= W - near_ && a[1] <= near_ && a[3] >= g_uw.h - near_) {
+                a[0] = std::min(a[0], -OVER); a[1] = std::min(a[1], -OVER); a[2] = std::max(a[2], W + OVER); a[3] = std::max(a[3], g_uw.h + OVER);
+            }
+        }
+        if (op == OP_EXTEND && ra == 0x40806a && sheet != SHEET_SOLID) CloseSeams(a);
         if (ThinLine(op, a, sheet)) return;
         if (g_recOn && kOps[op].args) Record(op, a, sheet);
         Area(std::max(M, g_uw.visL), std::min(M + W, g_uw.visR));
@@ -1023,10 +1089,16 @@ static void FrameEnd() {
     Area(0, g_uw.wide);
 }
 
+#include "interp.inl"
+
 static void __cdecl WrapPre(int n) {
     if (!g_uw.active) { if (g_cfg.debug && kWraps[n].kind == K_FRAME) DebugPoll(GetTickCount()); return; }   // test commands also work in the 16:9 comparison
     Kind k = kWraps[n].kind;
-    if (k == K_FRAME) { FrameStart(); return; }
+    if (k == K_FRAME) {
+        FrameStart();
+        IqBegin();
+        return;
+    }
     if (g_sp < 16) g_stack[g_sp] = { g_force, g_forced, g_cullWide };
     g_sp++;
     switch (k) {
@@ -1046,7 +1118,11 @@ static void __cdecl WrapPost(int n) {
     if (!g_uw.active) return;
     Timed timed;
     Kind k = kWraps[n].kind;
-    if (k == K_FRAME) { FrameEnd(); return; }
+    if (k == K_FRAME) {
+        FrameEnd();
+        IqEnd();
+        return;
+    }
     if (g_sp > 0) g_sp--;
     if (g_sp < 16) { g_force = g_stack[g_sp].force; g_forced = g_stack[g_sp].forced; }
     if (k == K_WORLD && g_sp < 16) Cull(g_stack[g_sp].cull);
@@ -1435,6 +1511,7 @@ bool InstallMod() {
     FlushInstructionCache(GetCurrentProcess(), text, 0x761000 - 0x401000);
     LogLine("SELFTEST hooks: %d places changed, 0 missing", (int)g_patches.size());
     g_rec.reserve(2048);
+    if (g_cfg.fps > 60 && WideScreen()) IqInstall();         // without the wide picture nothing of it would run
 
     // DxLib loads winmm.dll at the latest while it starts; the size may already be chosen by then
     if (G<int>(D_INIT) == 0 && G<int>(D_MAINW) == G<int>(G_W) && G<int>(G_W) > 0) {
@@ -1457,6 +1534,50 @@ void TestPhase(int what) {
 void TestWrapFn(int n, void* f) { g_wrapFn[n] = f; }
 void TestMask(void* f) { *(void**)&o_FillMask = f; }
 uint32_t TestParamVa() { return D_PARAM; }
+// Fps=120: cur = x, y, kind of picture of each sprite; out = the place in the last call it was linked to (x, y, linked). Returns the milliseconds.
+double TestPair(const int* cur, int nCur, int* out, bool first) {
+    auto make = [](std::vector<IqOp>& v, const int* s, int n) {
+        v.clear();
+        for (int i = 0; i < n; i++) { IqOp o = {}; o.e = E_ROTA; o.text = -1; o.ph = PH_WORLD; o.key = s[i * 3 + 2]; o.a[0] = s[i * 3]; o.a[1] = s[i * 3 + 1]; o.a[2] = AsI(1.0f); v.push_back(o); }
+    };
+    if (first) g_iqOld.clear();
+    make(g_iq, cur, nCur);
+    g_iqAt.zoom = 1;
+    LONGLONG t = Now();
+    IqPair();
+    double ms = IqMs(Now() - t);
+    for (int i = 0; i < nCur; i++) { out[i * 3] = g_iq[i].p[0]; out[i * 3 + 1] = g_iq[i].p[1]; out[i * 3 + 2] = g_iq[i].paired; }
+    std::swap(g_iq, g_iqOld);
+    for (IqOp& o : g_iqOld) o.paired = o.shift = false;
+    return ms;
+}
+// Pictures inside each other at one place, each growing a little every tick (background 108): out = the size each one was linked to, -1 = new.
+void TestRings(const float* size, int n, int x, float* out, bool first) {
+    if (first) g_iqOld.clear();
+    g_iq.clear(); g_iqAt.zoom = 1;
+    for (int i = 0; i < n; i++) { IqOp o = {}; o.e = E_ROTA; o.text = -1; o.ph = PH_BG; o.key = 9; o.a[0] = x; o.a[1] = 744; o.a[2] = AsI(size[i]); g_iq.push_back(o); }
+    IqPair();
+    for (int i = 0; i < n; i++) out[i] = g_iq[i].paired ? AsF(g_iq[i].p[2]) : -1;
+    std::swap(g_iq, g_iqOld);
+    for (IqOp& o : g_iqOld) o.paired = o.shift = false;
+}
+void TestBeam(const float* v, int n, float* out, bool first) {   // v: x, y, angle of each piece; out: x, y halfway-source, linked
+    if (first) g_iqOld.clear();
+    g_iq.clear(); g_iqAt.zoom = 1;
+    for (int i = 0; i < n; i++) { IqOp o = {}; o.e = E_ROTA; o.text = -1; o.ph = PH_WORLD; o.key = 9; o.a[0] = (int)v[i * 3]; o.a[1] = (int)v[i * 3 + 1]; o.a[2] = AsI(1.875f); o.a[3] = AsI(v[i * 3 + 2]); g_iq.push_back(o); }
+    IqPair();
+    for (int i = 0; i < n; i++) { out[i * 3] = (float)g_iq[i].p[0]; out[i * 3 + 1] = (float)g_iq[i].p[1]; out[i * 3 + 2] = g_iq[i].paired; }
+    std::swap(g_iq, g_iqOld);
+    for (IqOp& o : g_iqOld) o.paired = o.shift = false;
+}
+int TestList(bool on) { if (on) { g_iqMode = 2; G<int>(0x14736cc) = 1; IqBegin(); return g_iqRec; } int n = (int)g_iq.size(); g_iqRec = false; g_iq.clear(); return n; }
+bool TestFpsInstall() { return IqInstall(); }
+int TestGuard(double ms, int ticks, int* paused) {              // how often 120 pictures were given up, and for how many ticks
+    static IqGuard g; int n = 0;
+    if (ms <= 0) { g = IqGuard(); return 0; }
+    for (int i = 0; i < ticks; i++) { n += g.Tick(ms); *paused += g.pause > 0; }
+    return n;
+}
 void TestFree(void* f) { g_freeFn = f; }
 void TestText(void* f) { g_textFn = f; }
 void TestSize(void* apply, void* size) { *(void**)&o_ApplySize = apply; *(void**)&o_WindowSize = size; }

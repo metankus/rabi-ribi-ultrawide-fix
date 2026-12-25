@@ -42,6 +42,7 @@ static void ReadConfig() {
     lstrcatW(g_iniPath, L"ultrawide.ini");
     g_iniTime = IniWriteTime();
     g_cfg.enabled = GetPrivateProfileIntW(L"Ultrawide", L"Enabled", 1, g_iniPath) != 0;
+    g_cfg.fps = GetPrivateProfileIntW(L"Ultrawide", L"Fps", 120, g_iniPath) > 60 ? 120 : 60;       // 0 and nonsense = 60
     g_cfg.log = GetPrivateProfileIntW(L"Debug", L"Log", 1, g_iniPath) != 0;
     g_cfg.debug = GetPrivateProfileIntW(L"Debug", L"Debug", 0, g_iniPath) != 0;
     if (g_cfg.debug) {
@@ -195,7 +196,7 @@ static void Init() {
             LogOpen(logPath);
         }
     }
-    LogLine("Rabi-Ribi ultrawide fix v" UW_VERSION ", enabled=%d debug=%d hud=%s", g_cfg.enabled, g_cfg.debug, HudModeName());
+    LogLine("Rabi-Ribi ultrawide fix v" UW_VERSION ", enabled=%d debug=%d hud=%s fps=%d", g_cfg.enabled, g_cfg.debug, HudModeName(), g_cfg.fps);
     auto* dos = (IMAGE_DOS_HEADER*)GetModuleHandleW(nullptr);
     auto* nt = (IMAGE_NT_HEADERS*)((BYTE*)dos + dos->e_lfanew);
     LogLine("host %ls pid %lu, exe timestamp %08X, screen %dx%d%s", GAME_EXE, GetCurrentProcessId(), nt->FileHeader.TimeDateStamp,

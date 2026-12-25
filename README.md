@@ -2,7 +2,7 @@
 
 [![Download](https://img.shields.io/github/v/release/metankus/rabi-ribi-ultrawide-fix?label=download&style=flat-square)](https://github.com/metankus/rabi-ribi-ultrawide-fix/releases/latest) [![Downloads](https://img.shields.io/github/downloads/metankus/rabi-ribi-ultrawide-fix/total?style=flat-square)](https://github.com/metankus/rabi-ribi-ultrawide-fix/releases)
 
-An **ultrawide / widescreen fix for Rabi-Ribi** on PC. The game only knows 16:9 pictures; this mod fills 21:9 screens (e.g. 3440x1440) without stretching: Hor+ view, backgrounds continued to the screen edges, HUD position options, menus and dialogues kept at their original size in the center.
+An **ultrawide / widescreen fix for Rabi-Ribi** on PC. The game only knows 16:9 pictures; this mod fills 21:9 screens (e.g. 3440x1440) without stretching: Hor+ view, backgrounds continued to the screen edges, 120 FPS (the game itself keeps its normal speed), HUD position options, menus and dialogues kept at their original size in the center.
 
 **[Download the latest version](https://github.com/metankus/rabi-ribi-ultrawide-fix/releases/latest)** (the `.zip` under Assets) and extract it into the game folder. Details below.
 
@@ -28,6 +28,11 @@ An **ultrawide / widescreen fix for Rabi-Ribi** on PC. The game only knows 16:9 
 - Menus, dialogues and boss health bars keep their original size in the center.
   The title screen, story pictures and tutorial pages stay 16:9 with black
   sides.
+- 120 FPS: movement and scrolling are shown at 120 pictures per second on
+  displays with at least 100 Hz. The game itself still runs at its normal speed
+  (60 steps per second): between two steps the mod draws one more picture with
+  everything halfway. Animation frames, colors and fades stay at 60. This adds
+  about 8 ms of delay to the picture. Can be switched off with Fps=60.
 
 The mod only does something on a screen wider than 16:9. On a 16:9 or 16:10
 screen the game looks exactly like the original.
@@ -53,6 +58,7 @@ Hud=between      between = halfway between the edges and the center (default)
 HudAspect=0      Width of the area the HUD spreads over with Hud=edges, as an
                  aspect ratio, e.g. 21:9 or 2.0. 0 = the whole screen.
                  Hud=between moves the HUD half of that distance.
+Fps=120          120 = 120 pictures per second, 60 = the original 60
 ```
 
 ```
@@ -61,8 +67,8 @@ Log=1            1 = write a short ultrawide_log.txt into the game folder
 ```
 
 Hud and HudAspect can be changed while the game is running: save the file and
-the HUD moves within a few seconds. Enabled and Log need a restart. The ini
-file is optional; without it the values above are used. Comments in the file
+the HUD moves within a few seconds. Enabled, Fps and Log need a restart. The
+ini file is optional; without it the values above are used. Comments in the file
 must be on their own lines (starting with ;), not after a value.
 
 ## Uninstall
@@ -74,11 +80,9 @@ The mod does not modify any game files or saves.
 
 ## Compatibility
 
-- Tested on a 3440x1440 screen with the game's resolution set to 1920x1080:
-   ```
-   borderless, fullscreen and window. Other ultrawide resolutions use the same
-   code but are untested.
-   ```
+- Tested on a 3440x1440 screen with the game's resolution set to 1920x1080
+  (borderless, fullscreen and window) and 2560x1440. Other ultrawide resolutions use the same
+  code but are untested.
 - Made for the Steam version of Rabi-Ribi (Windows, version 2.0.1, Steam build
   21687764), with and without its DLCs. Other versions are not supported.
 - The mod ignores the game's own launch options -21:9, -16:10 and -4:3 (checked
@@ -91,7 +95,12 @@ The mod does not modify any game files or saves.
    ```
 - The mod checks at startup that it finds everything it needs. If anything is
   different it does not switch on at all (the log says "NOT active") and the
-  game runs as without the mod.
+  game runs as without the mod. The 120 FPS part has its own check: if only
+  that one fails, the game stays at 60.
+- 120 FPS works together with the wide picture only, not on 16:9 screens. It
+  stays off when the display runs below 100 Hz and with the game's launch
+  option -nofpslimit. When the graphics card cannot keep up, the mod goes back
+  to 60 for a while. The log says what it decided.
 
 ## Known limits
 
@@ -126,7 +135,9 @@ rendering in memory. Heuristic scanners sometimes flag this technique. The full 
 
 **Can it unlock the frame rate?**
 
-No. The game counts frames, so a higher frame rate would speed it up.
+It shows 120 pictures per second, see Fps in CONFIGURATION. The game counts
+frames, so its own logic has to stay at 60 steps or it would speed up. More
+than 120 is not supported.
 
 **Something looks wrong.**
 
@@ -139,12 +150,22 @@ winmm.dll is a proxy of the Windows system library. When the game starts it
 redirects calls to the game's graphics library (DxLib) in memory: the game gets
 a wider picture, the world is drawn with a wider camera that stays inside the
 room, backgrounds are repeated or mirrored on the sides and the HUD is moved
-outwards. The game files on disk are never changed.
+outwards. For 120 FPS the draw calls of each step are kept in a list, which is
+drawn twice: once with everything halfway to the new place, once exactly as the
+game wanted it. The game files on disk are never changed.
 
 The source code can be built with Visual Studio 2022 (C++ x86 build tools) by
 running build.bat; the result is build\winmm.dll.
 
 ## Changes
+
+### 1.1.0
+
+- 120 pictures per second instead of 60 (needs a display with at least 100 Hz).
+  The game speed does not change. New setting Fps in ultrawide.ini, 60 = off.
+- Fixed: a thin vertical line in some cave backgrounds while the camera zooms
+  (e.g. in the fight with Ribbon). It comes from the game itself at 1080p, which
+  rounds the edges of its background tiles so that a pixel can stay empty.
 
 ### 1.0.2
 
